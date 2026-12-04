@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import math
 import os
 import sys
 import tkinter as tk
@@ -214,6 +215,118 @@ def pokaz_na_srodku(okno, ekran, obszar):
         ustaw_pozycje(uchwyt, None, x, y, 0, 0, 0x15)  # NOSIZE | NOZORDER | NOACTIVATE
 
 
+def _funkcja_okna(nazwa, argumenty, wynik):
+    funkcja = getattr(ctypes.WinDLL("user32"), nazwa)
+    funkcja.argtypes = argumenty
+    funkcja.restype = wynik
+    return funkcja
+
+
+def ustaw_styl_okna_aplikacji(uchwyt):
+    """Okno bez systemowej ramki nadal widoczne na pasku zadań i w Alt+Tab."""
+    rozmiar = ctypes.c_ssize_t
+    pobierz = _funkcja_okna("GetWindowLongPtrW", (wintypes.HWND, ctypes.c_int), rozmiar)
+    ustaw = _funkcja_okna("SetWindowLongPtrW", (wintypes.HWND, ctypes.c_int, rozmiar), rozmiar)
+    rozszerzony = pobierz(uchwyt, -20)  # GWL_EXSTYLE
+    ustaw(uchwyt, -20, (rozszerzony & ~0x80) | 0x40000)  # bez TOOLWINDOW, z APPWINDOW
+    styl = pobierz(uchwyt, -16)  # GWL_STYLE
+    ustaw(uchwyt, -16, styl | 0x20000)  # WS_MINIMIZEBOX: klik na pasku zadań minimalizuje okno
+
+
+def zaokraglij_rogi(uchwyt, zaokraglone=True):
+    try:
+        ustaw_atrybut = ctypes.WinDLL("dwmapi").DwmSetWindowAttribute
+    except (OSError, AttributeError):
+        return
+    ustaw_atrybut.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+    dane = ctypes.c_uint32(2 if zaokraglone else 1)  # DWMWCP_ROUND / DWMWCP_DONOTROUND
+    ustaw_atrybut(uchwyt, 33, ctypes.byref(dane), ctypes.sizeof(dane))
+
+
+def _rgb(kolor):
+    return tuple(int(kolor[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def obraz_zaokraglony(master, szer, wys, promien, wypelnienie, tlo, obrys=None):
+    """Prostokąt z wygładzonymi (antyaliasowanymi) rogami jako PhotoImage."""
+    tlo_rgb, wyp_rgb = _rgb(tlo), _rgb(wypelnienie)
+    obr_rgb = _rgb(obrys) if obrys else wyp_rgb
+
+    def mieszaj(a, b, t):
+        return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+    pol_s, pol_w = szer / 2, wys / 2
+    wiersze = []
+    for y in range(wys):
+        qy = abs(y + 0.5 - pol_w) - (pol_w - promien)
+        wiersz = []
+        for x in range(szer):
+            qx = abs(x + 0.5 - pol_s) - (pol_s - promien)
+            odl = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - promien
+            zewn = min(1.0, max(0.0, 0.5 - odl))
+            wewn = min(1.0, max(0.0, 0.5 - (odl + 1))) if obrys else zewn
+            kolor = mieszaj(mieszaj(tlo_rgb, obr_rgb, zewn), wyp_rgb, wewn)
+            wiersz.append("#%02x%02x%02x" % kolor)
+        wiersze.append("{" + " ".join(wiersz) + "}")
+    obraz = tk.PhotoImage(master=master, width=szer, height=wys)
+    obraz.put(" ".join(wiersze))
+    return obraz
+
+
+class PrzyciskZaokraglony(tk.Canvas):
+    """Przycisk z zaokrąglonymi rogami, podświetleniem i obsługą klawiatury."""
+
+    def __init__(self, rodzic, polecenie, *, tekst="", ikona="", tlo, wyglad, wys=34, szer=None,
+                 promien=None, czcionka=("Segoe UI Semibold", 10),
+                 czcionka_ikony=("Segoe MDL2 Assets", 10)):
+        f_tekstu = font.Font(root=rodzic, font=czcionka)
+        f_ikony = font.Font(root=rodzic, font=czcionka_ikony)
+        szer_ikony = f_ikony.measure(ikona) if ikona else 0
+        szer_tekstu = f_tekstu.measure(tekst) if tekst else 0
+        odstep = 8 if ikona and tekst else 0
+        if szer is None:
+            szer = szer_ikony + odstep + szer_tekstu + 2 * 16
+        promien = wys // 2 if promien is None else promien
+        super().__init__(rodzic, width=szer, height=wys, bg=tlo, highlightthickness=0, bd=0,
+                         cursor="hand2", takefocus=1)
+        self.polecenie, self.wyglad, self._nad = polecenie, wyglad, False
+        self.obrazy = {stan: obraz_zaokraglony(self, szer, wys, promien, wyp, tlo, obr)
+                       for stan, (wyp, obr, _) in wyglad.items()}
+        self.create_image(0, 0, anchor="nw", image=self.obrazy["normal"], tags="tlo")
+        x = (szer - (szer_ikony + odstep + szer_tekstu)) / 2
+        if ikona:
+            self.create_text(x + szer_ikony / 2, wys / 2 + 1, text=ikona, font=czcionka_ikony,
+                             tags=("napis", "ikona"))
+        if tekst:
+            self.create_text(x + szer_ikony + odstep + szer_tekstu / 2, wys / 2, text=tekst,
+                             font=czcionka, tags="napis")
+        self._stan("normal")
+        self.bind("<Enter>", lambda _: self._najechanie(True))
+        self.bind("<Leave>", lambda _: self._najechanie(False))
+        self.bind("<ButtonPress-1>", lambda _: self._stan("press"))
+        self.bind("<ButtonRelease-1>", self._puszczenie)
+        self.bind("<FocusIn>", lambda _: self._stan("hover"))
+        self.bind("<FocusOut>", lambda _: self._stan("hover" if self._nad else "normal"))
+        for klawisz in ("<Return>", "<space>"):
+            self.bind(klawisz, lambda _: self.polecenie())
+
+    def _stan(self, stan):
+        self.itemconfigure("tlo", image=self.obrazy[stan])
+        self.itemconfigure("napis", fill=self.wyglad[stan][2])
+
+    def _najechanie(self, nad):
+        self._nad = nad
+        self._stan("hover" if nad else "normal")
+
+    def _puszczenie(self, _):
+        self._stan("hover" if self._nad else "normal")
+        if self._nad:
+            self.polecenie()
+
+    def ustaw_ikone(self, znak):
+        self.itemconfigure("ikona", text=znak)
+
+
 class Aplikacja(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -235,6 +348,7 @@ class Aplikacja(tk.Tk):
         self._ustaw_ikone()
         self._naglowek()
         self._korpus()
+        self._wlasna_ramka()
         self.odswiez()
         self.bind("<Control-f>", self._skup_wyszukiwanie)
         self.bind("<Control-n>", self._nowa_ze_skrotu)
@@ -304,7 +418,7 @@ class Aplikacja(tk.Tk):
             self.iconphoto(True, self.logo)
 
     def _naglowek(self):
-        bar = tk.Frame(self, bg=FOREST)
+        bar = self.pasek_naglowka = tk.Frame(self, bg=FOREST)
         bar.pack(fill="x")
         podpis = tk.Frame(bar, bg=FOREST)
         podpis.pack(side="left", padx=20, pady=12)
@@ -312,10 +426,173 @@ class Aplikacja(tk.Tk):
             tk.Label(podpis, image=self.logo, bg=FOREST, borderwidth=0).pack(side="left", padx=(0, 13))
         tk.Label(podpis, text="Archiwum Książek", bg=FOREST, fg=CAPTION_TEXT, borderwidth=0,
                  font=("Georgia", 24)).pack(side="left")
-        ttk.Button(bar, text="ⓘ  Instrukcja", style="Header.TButton",
-                   command=self.pokaz_instrukcje).pack(side="right", padx=20)
+        self.przyciski_okna = tk.Frame(bar, bg=FOREST)
+        self.przycisk_max = None
+        if sys.platform == "win32":
+            self.przyciski_okna.pack(side="right", padx=(0, 16))
+            zwykly = {"normal": (FOREST, None, "#cfd9d2"), "hover": ("#2c5245", None, "#ffffff"),
+                      "press": ("#356152", None, "#ffffff")}
+            zamykanie = {"normal": (FOREST, None, "#cfd9d2"), "hover": ("#c42b1c", None, "#ffffff"),
+                         "press": ("#a32518", None, "#ffffff")}
+            for znak, polecenie, wyglad in (
+                ("", self.minimalizuj, zwykly),
+                ("", self.przelacz_maksymalizacje, zwykly),
+                ("", self.zamknij, zamykanie),
+            ):
+                przycisk = PrzyciskZaokraglony(
+                    self.przyciski_okna, polecenie, ikona=znak, tlo=FOREST, wyglad=wyglad,
+                    szer=34, wys=30, promien=8, czcionka_ikony=("Segoe MDL2 Assets", 8))
+                przycisk.pack(side="left", padx=2)
+                if polecenie == self.przelacz_maksymalizacje:
+                    self.przycisk_max = przycisk
+            tk.Frame(bar, bg="#34594b", width=1, height=24).pack(side="right", padx=(14, 12))
+        PrzyciskZaokraglony(
+            bar, self.pokaz_instrukcje, tekst="Instrukcja", ikona="", tlo=FOREST, wys=36,
+            wyglad={"normal": ("#21463a", "#3a6656", CAPTION_TEXT),
+                    "hover": ("#2a5546", GOLD, "#ffffff"),
+                    "press": ("#1b3d32", GOLD, "#ffffff")},
+        ).pack(side="right", padx=(20, 0))
         tk.Frame(self, bg=GOLD, height=2).pack(fill="x")
+        self.elementy_przeciagania = (bar, podpis, *podpis.winfo_children())
         self.bind("<F1>", self.pokaz_instrukcje)
+
+    # ---------- własny pasek tytułu (Windows) ----------
+    def _wlasna_ramka(self):
+        self.zmaksymalizowane = False
+        self.normalna_geometria = None
+        self._chwyt = None
+        self._zmiana = None
+        if sys.platform != "win32":
+            return
+        self.overrideredirect(True)
+        for element in self.elementy_przeciagania:
+            element.bind("<ButtonPress-1>", self._chwyc)
+            element.bind("<B1-Motion>", self._przesun)
+            element.bind("<ButtonRelease-1>", self._upusc)
+            element.bind("<Double-Button-1>", self.przelacz_maksymalizacje)
+
+        # Uchwyty do zmiany rozmiaru na krawędziach okna.
+        self.uchwyty = []
+        for krawedz, kursor in (("e", "sb_h_double_arrow"), ("w", "sb_h_double_arrow"),
+                                ("s", "sb_v_double_arrow"), ("se", "size_nw_se"),
+                                ("sw", "size_ne_sw")):
+            uchwyt = tk.Frame(self, bg=BG, cursor=kursor)
+            uchwyt.bind("<ButtonPress-1>", lambda e, k=krawedz: self._zacznij_zmiane(e, k))
+            uchwyt.bind("<B1-Motion>", self._zmien_rozmiar)
+            self.uchwyty.append((uchwyt, krawedz))
+        self.after(10, self._pokaz_w_pasku_zadan)
+
+    def _uchwyt_okna(self):
+        return int(self.wm_frame(), 0)
+
+    def _pokaz_w_pasku_zadan(self):
+        self.update_idletasks()
+        ustaw_styl_okna_aplikacji(self._uchwyt_okna())
+        ekran, obszar = obszary_monitora(self)
+        szer = min(1180, obszar.right - obszar.left)
+        wys = min(720, obszar.bottom - obszar.top)
+        x = obszar.left + (obszar.right - obszar.left - szer) // 2
+        y = obszar.top + (obszar.bottom - obszar.top - wys) // 2
+        self.geometry(f"{szer}x{wys}+{x}+{y}")
+        self.withdraw()
+        self.after(10, self._po_pokazaniu)
+
+    def _po_pokazaniu(self):
+        self.deiconify()
+        zaokraglij_rogi(self._uchwyt_okna())
+        self._ustaw_uchwyty()
+        self.focus_force()
+
+    def _ustaw_uchwyty(self):
+        gora = self.pasek_naglowka.winfo_height() + 2
+        for uchwyt, krawedz in self.uchwyty:
+            if self.zmaksymalizowane:
+                uchwyt.place_forget()
+                continue
+            miejsce = {
+                "e": dict(relx=1, x=-5, y=gora, width=5, relheight=1, height=-gora - 12),
+                "w": dict(x=0, y=gora, width=5, relheight=1, height=-gora - 12),
+                "s": dict(x=12, rely=1, y=-5, relwidth=1, width=-24, height=5),
+                "se": dict(relx=1, x=-12, rely=1, y=-12, width=12, height=12),
+                "sw": dict(x=0, rely=1, y=-12, width=12, height=12),
+            }[krawedz]
+            uchwyt.place(**miejsce)
+            uchwyt.lift()
+
+    def _chwyc(self, zdarzenie):
+        self._chwyt = (zdarzenie.x_root - self.winfo_x(), zdarzenie.y_root - self.winfo_y())
+
+    def _przesun(self, zdarzenie):
+        if self._chwyt is None:
+            return
+        if self.zmaksymalizowane:
+            # Przeciągnięcie zmaksymalizowanego okna przywraca je pod kursorem.
+            szer, wys = self.normalny_rozmiar
+            proporcja = self._chwyt[0] / max(1, self.winfo_width())
+            self._chwyt = (int(szer * proporcja), self._chwyt[1])
+            self.zmaksymalizowane = False
+            self.geometry(f"{szer}x{wys}")
+            self._po_zmianie_stanu()
+        dx, dy = self._chwyt
+        self.geometry(f"+{zdarzenie.x_root - dx}+{zdarzenie.y_root - dy}")
+
+    def _upusc(self, zdarzenie):
+        if self._chwyt is not None and not self.zmaksymalizowane:
+            _, obszar = obszary_monitora(self)
+            if zdarzenie.y_root <= obszar.top:  # upuszczenie przy górnej krawędzi = maksymalizacja
+                self.geometry(f"+{self.winfo_x()}+{obszar.top}")
+                self.przelacz_maksymalizacje()
+        self._chwyt = None
+
+    def _zacznij_zmiane(self, zdarzenie, krawedz):
+        self._zmiana = (krawedz, zdarzenie.x_root, zdarzenie.y_root, self.winfo_x(),
+                        self.winfo_y(), self.winfo_width(), self.winfo_height())
+
+    def _zmien_rozmiar(self, zdarzenie):
+        if self._zmiana is None:
+            return
+        krawedz, x0, y0, x, y, szer, wys = self._zmiana
+        dx, dy = zdarzenie.x_root - x0, zdarzenie.y_root - y0
+        min_szer, min_wys = self.minsize()
+        if "e" in krawedz:
+            szer = max(min_szer, szer + dx)
+        if "s" in krawedz:
+            wys = max(min_wys, wys + dy)
+        if "w" in krawedz:
+            nowa = max(min_szer, szer - dx)
+            x += szer - nowa
+            szer = nowa
+        self.geometry(f"{szer}x{wys}+{x}+{y}")
+
+    def minimalizuj(self):
+        _funkcja_okna("ShowWindow", (wintypes.HWND, ctypes.c_int), wintypes.BOOL)(
+            self._uchwyt_okna(), 6)  # SW_MINIMIZE
+
+    def przelacz_maksymalizacje(self, _=None):
+        if self.zmaksymalizowane:
+            self.zmaksymalizowane = False
+            self.geometry(self.normalna_geometria)
+        else:
+            self.normalna_geometria = self.geometry()
+            self.normalny_rozmiar = (self.winfo_width(), self.winfo_height())
+            _, obszar = obszary_monitora(self)
+            self.zmaksymalizowane = True
+            self.geometry(f"{obszar.right - obszar.left}x{obszar.bottom - obszar.top}"
+                          f"+{obszar.left}+{obszar.top}")
+        self._po_zmianie_stanu()
+
+    def _po_zmianie_stanu(self):
+        if self.przycisk_max is not None:
+            self.przycisk_max.ustaw_ikone("" if self.zmaksymalizowane else "")
+        zaokraglij_rogi(self._uchwyt_okna(), not self.zmaksymalizowane)
+        self._ustaw_uchwyty()
+
+    def zamknij(self):
+        polecenie = self.protocol("WM_DELETE_WINDOW")
+        if polecenie:
+            self.tk.call(polecenie)
+        else:
+            self.destroy()
 
     def pokaz_instrukcje(self, _=None):
         if self.okno_instrukcji is not None and self.okno_instrukcji.winfo_exists():
@@ -763,4 +1040,10 @@ class Aplikacja(tk.Tk):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        # Własny identyfikator: pasek zadań pokazuje logo programu zamiast ikony Pythona.
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ArchiwumKsiazek.Aplikacja")
+        except (AttributeError, OSError):
+            pass
     Aplikacja().mainloop()
