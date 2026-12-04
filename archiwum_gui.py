@@ -479,7 +479,11 @@ class Aplikacja(tk.Tk):
             uchwyt = tk.Frame(self, bg=BG, cursor=kursor)
             uchwyt.bind("<ButtonPress-1>", lambda e, k=krawedz: self._zacznij_zmiane(e, k))
             uchwyt.bind("<B1-Motion>", self._zmien_rozmiar)
+            uchwyt.bind("<ButtonRelease-1>", self._zakoncz_zmiane)
             self.uchwyty.append((uchwyt, krawedz))
+        self._duch = None
+        self._cel_rozmiaru = None
+        self._cel_pozycji = None
         self.after(10, self._pokaz_w_pasku_zadan)
 
     def _uchwyt_okna(self):
@@ -534,9 +538,20 @@ class Aplikacja(tk.Tk):
             self.geometry(f"{szer}x{wys}")
             self._po_zmianie_stanu()
         dx, dy = self._chwyt
-        self.geometry(f"+{zdarzenie.x_root - dx}+{zdarzenie.y_root - dy}")
+        # Łączenie zdarzeń: przy szybkim ruchu myszy okno przesuwa się tylko
+        # do ostatniej pozycji, zamiast nadrabiać zaległe kroki.
+        zaplanowane = self._cel_pozycji is not None
+        self._cel_pozycji = f"+{zdarzenie.x_root - dx}+{zdarzenie.y_root - dy}"
+        if not zaplanowane:
+            self.after_idle(self._zastosuj_pozycje)
+
+    def _zastosuj_pozycje(self):
+        if self._cel_pozycji is not None:
+            self.geometry(self._cel_pozycji)
+            self._cel_pozycji = None
 
     def _upusc(self, zdarzenie):
+        self._zastosuj_pozycje()
         if self._chwyt is not None and not self.zmaksymalizowane:
             _, obszar = obszary_monitora(self)
             if zdarzenie.y_root <= obszar.top:  # upuszczenie przy górnej krawędzi = maksymalizacja
@@ -547,6 +562,24 @@ class Aplikacja(tk.Tk):
     def _zacznij_zmiane(self, zdarzenie, krawedz):
         self._zmiana = (krawedz, zdarzenie.x_root, zdarzenie.y_root, self.winfo_x(),
                         self.winfo_y(), self.winfo_width(), self.winfo_height())
+        # Przerysowanie całego interfejsu trwa ok. 100 ms, więc podczas przeciągania
+        # pokazujemy lekki, półprzezroczysty podgląd nowego rozmiaru, a okno
+        # zmienia rozmiar raz — po puszczeniu przycisku myszy.
+        duch = self._duch = tk.Toplevel(self, bg=GOLD)
+        duch.overrideredirect(True)
+        duch.attributes("-alpha", 0.35, "-topmost", True)
+        tk.Frame(duch, bg=ACCENT).pack(fill="both", expand=True, padx=2, pady=2)
+        duch.geometry(self.geometry())
+        self._cel_rozmiaru = None
+
+    def _zakoncz_zmiane(self, _=None):
+        if self._duch is not None:
+            self._duch.destroy()
+            self._duch = None
+        if self._cel_rozmiaru is not None:
+            self.geometry(self._cel_rozmiaru)
+            self._cel_rozmiaru = None
+        self._zmiana = None
 
     def _zmien_rozmiar(self, zdarzenie):
         if self._zmiana is None:
@@ -562,7 +595,9 @@ class Aplikacja(tk.Tk):
             nowa = max(min_szer, szer - dx)
             x += szer - nowa
             szer = nowa
-        self.geometry(f"{szer}x{wys}+{x}+{y}")
+        self._cel_rozmiaru = f"{szer}x{wys}+{x}+{y}"
+        if self._duch is not None:
+            self._duch.geometry(self._cel_rozmiaru)
 
     def minimalizuj(self):
         _funkcja_okna("ShowWindow", (wintypes.HWND, ctypes.c_int), wintypes.BOOL)(
